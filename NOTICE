@@ -1,0 +1,10 @@
+poseidon2-merkle-go
+Copyright 2025 NixProtocol
+
+Website: https://nixprotocol.com
+GitHub:  https://github.com/nixprotocol
+
+Incremental Merkle tree with Poseidon2 hashing for zero-knowledge applications.
+Originally developed as part of the NixProtocol privacy infrastructure.
+
+This product includes software developed by NixProtocol.

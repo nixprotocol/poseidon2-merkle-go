@@ -1,0 +1,208 @@
+// Package merkle provides an append-only incremental Merkle tree using Poseidon2
+// as the hash function over the BN254 scalar field.
+//
+// The tree uses the frontier (incremental) approach from Tornado Cash / Semaphore:
+// only one value per level is stored as "frontier", making insertions O(depth).
+// A sparse node map is also maintained so that Merkle inclusion proofs can be
+// generated for any previously inserted leaf.
+//
+// This is a pure in-memory implementation with no storage dependencies, suitable
+// for client-side proof generation, testing, and any application that needs a
+// ZK-friendly Merkle tree.
+package merkle
+
+import (
+	"fmt"
+
+	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
+
+	poseidon2 "github.com/nixprotocol/poseidon2-go"
+)
+
+// MaxDepth is the maximum supported tree depth.
+const MaxDepth = 40
+
+// precomputedZeros[i] is the root of an empty subtree of height i.
+// zeros[0] = 0 (empty leaf), zeros[i] = Hash2(zeros[i-1], zeros[i-1]).
+var precomputedZeros [MaxDepth + 1]fr.Element
+
+func init() {
+	for i := 1; i <= MaxDepth; i++ {
+		precomputedZeros[i] = poseidon2.Hash2(precomputedZeros[i-1], precomputedZeros[i-1])
+	}
+}
+
+// ZeroHash returns the root of an empty subtree at the given level.
+// Level 0 is the leaf level (returns zero). Level d is the root of a depth-d
+// empty tree. Panics if level > [MaxDepth].
+func ZeroHash(level uint32) fr.Element {
+	return precomputedZeros[level]
+}
+
+// nodeKey identifies a node in the sparse tree by level and horizontal index.
+type nodeKey struct {
+	level uint32
+	index uint64
+}
+
+// Tree is an append-only incremental Merkle tree using Poseidon2 hashing.
+//
+// The tree supports two operations: [Tree.Insert] appends a new leaf and returns
+// the updated root, and [Tree.Path] generates a Merkle inclusion proof for any
+// previously inserted leaf.
+type Tree struct {
+	depth    uint32
+	count    uint64
+	frontier [MaxDepth]fr.Element
+	nodes    map[nodeKey]fr.Element
+}
+
+// New creates a new empty Merkle tree with the given depth.
+// The tree can hold up to 2^depth leaves. Depth must be between 1 and [MaxDepth].
+func New(depth uint32) (*Tree, error) {
+	if depth == 0 || depth > MaxDepth {
+		return nil, fmt.Errorf("merkle: depth must be between 1 and %d, got %d", MaxDepth, depth)
+	}
+	return &Tree{
+		depth: depth,
+		nodes: make(map[nodeKey]fr.Element),
+	}, nil
+}
+
+// Depth returns the tree depth.
+func (t *Tree) Depth() uint32 { return t.depth }
+
+// NextIndex returns the index that will be assigned to the next inserted leaf.
+func (t *Tree) NextIndex() uint64 { return t.count }
+
+// Count returns the number of leaves inserted so far.
+func (t *Tree) Count() uint64 { return t.count }
+
+// Root returns the current Merkle root. For an empty tree, this is the root of
+// a tree where all leaves are zero (precomputedZeros[depth]).
+func (t *Tree) Root() fr.Element {
+	if t.count == 0 {
+		return precomputedZeros[t.depth]
+	}
+	// The root is always the node at (depth, 0)
+	if v, ok := t.nodes[nodeKey{level: t.depth, index: 0}]; ok {
+		return v
+	}
+	return precomputedZeros[t.depth]
+}
+
+// Leaf returns the leaf at the given index, or an error if the index is out of
+// range.
+func (t *Tree) Leaf(index uint64) (fr.Element, error) {
+	if index >= t.count {
+		return fr.Element{}, fmt.Errorf("merkle: leaf index %d out of range (count=%d)", index, t.count)
+	}
+	if v, ok := t.nodes[nodeKey{level: 0, index: index}]; ok {
+		return v, nil
+	}
+	return fr.Element{}, nil
+}
+
+// Insert appends a leaf to the tree using the frontier approach.
+// Returns the new root and the leaf index. Returns an error if the tree is full.
+func (t *Tree) Insert(leaf fr.Element) (root fr.Element, index uint64, err error) {
+	maxLeaves := uint64(1) << t.depth
+	if t.count >= maxLeaves {
+		return fr.Element{}, 0, fmt.Errorf("merkle: tree is full (max %d leaves)", maxLeaves)
+	}
+
+	index = t.count
+
+	// Store the leaf
+	t.nodes[nodeKey{level: 0, index: index}] = leaf
+
+	// Walk up the tree using the frontier approach
+	current := leaf
+	idx := index
+	for level := uint32(0); level < t.depth; level++ {
+		if idx%2 == 0 {
+			// Left child: store current as frontier, hash with zero sibling
+			t.frontier[level] = current
+			current = poseidon2.Hash2(current, precomputedZeros[level])
+		} else {
+			// Right child: hash with stored frontier (left sibling)
+			current = poseidon2.Hash2(t.frontier[level], current)
+		}
+		// Store the computed parent node
+		parentIndex := idx / 2
+		t.nodes[nodeKey{level: level + 1, index: parentIndex}] = current
+		idx = parentIndex
+	}
+
+	t.count++
+	return current, index, nil
+}
+
+// Proof holds a Merkle inclusion proof: the leaf value, its index, and the
+// sibling hashes from leaf level to root.
+type Proof struct {
+	// Leaf is the value at the proven position.
+	Leaf fr.Element
+	// Index is the leaf position in the tree.
+	Index uint64
+	// Siblings contains one hash per level, from level 0 (leaf level) up to
+	// level depth-1. Siblings[i] is the sibling node at level i.
+	Siblings []fr.Element
+}
+
+// Path generates a Merkle inclusion proof for the leaf at the given index.
+// Returns an error if the index is out of range.
+func (t *Tree) Path(index uint64) (*Proof, error) {
+	if index >= t.count {
+		return nil, fmt.Errorf("merkle: leaf index %d out of range (count=%d)", index, t.count)
+	}
+
+	leaf, _ := t.Leaf(index)
+	siblings := make([]fr.Element, t.depth)
+
+	idx := index
+	for level := uint32(0); level < t.depth; level++ {
+		var siblingIdx uint64
+		if idx%2 == 0 {
+			siblingIdx = idx + 1
+		} else {
+			siblingIdx = idx - 1
+		}
+
+		if v, ok := t.nodes[nodeKey{level: level, index: siblingIdx}]; ok {
+			siblings[level] = v
+		} else {
+			// Sibling hasn't been computed — it's a zero subtree
+			siblings[level] = precomputedZeros[level]
+		}
+
+		idx /= 2
+	}
+
+	return &Proof{
+		Leaf:     leaf,
+		Index:    index,
+		Siblings: siblings,
+	}, nil
+}
+
+// VerifyProof checks a Merkle inclusion proof against the given root and depth.
+// This is a standalone function — it does not require a [Tree] instance.
+func VerifyProof(proof *Proof, root fr.Element, depth uint32) bool {
+	if proof == nil || uint32(len(proof.Siblings)) != depth {
+		return false
+	}
+
+	current := proof.Leaf
+	idx := proof.Index
+	for level := uint32(0); level < depth; level++ {
+		if idx%2 == 0 {
+			current = poseidon2.Hash2(current, proof.Siblings[level])
+		} else {
+			current = poseidon2.Hash2(proof.Siblings[level], current)
+		}
+		idx /= 2
+	}
+
+	return current.Equal(&root)
+}
