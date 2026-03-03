@@ -2,6 +2,7 @@ package merkle
 
 import (
 	"bytes"
+	"errors"
 	"sync"
 	"testing"
 
@@ -28,6 +29,9 @@ func TestNew(t *testing.T) {
 	if tree.NextIndex() != 0 {
 		t.Fatalf("nextIndex = %d, want 0", tree.NextIndex())
 	}
+	if tree.Capacity() != 1<<20 {
+		t.Fatalf("capacity = %d, want %d", tree.Capacity(), 1<<20)
+	}
 }
 
 func TestNew_InvalidDepth(t *testing.T) {
@@ -35,9 +39,16 @@ func TestNew_InvalidDepth(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for depth 0")
 	}
+	if !errors.Is(err, ErrDepthOutOfRange) {
+		t.Fatalf("expected ErrDepthOutOfRange, got %v", err)
+	}
+
 	_, err = New(MaxDepth + 1)
 	if err == nil {
 		t.Fatal("expected error for depth > MaxDepth")
+	}
+	if !errors.Is(err, ErrDepthOutOfRange) {
+		t.Fatalf("expected ErrDepthOutOfRange, got %v", err)
 	}
 }
 
@@ -60,8 +71,6 @@ func TestNew_BoundaryDepths(t *testing.T) {
 func TestEmptyTreeRoot(t *testing.T) {
 	tree, _ := New(20)
 	root := tree.Root()
-
-	// Manually compute: empty root at depth 20
 	expected := ZeroHash(20)
 	if !root.Equal(&expected) {
 		t.Fatalf("empty root mismatch")
@@ -69,8 +78,7 @@ func TestEmptyTreeRoot(t *testing.T) {
 }
 
 func TestEmptyTreeRoot_MatchesNixCosmos(t *testing.T) {
-	// Verify zero hashes match the Poseidon2 computation
-	var z fr.Element // zero
+	var z fr.Element
 	for i := uint32(1); i <= 5; i++ {
 		expected := poseidon2.Hash2(ZeroHash(i-1), ZeroHash(i-1))
 		got := ZeroHash(i)
@@ -102,13 +110,11 @@ func TestInsert_FirstLeaf(t *testing.T) {
 		t.Fatalf("count = %d, want 1", tree.Count())
 	}
 
-	// Root should not be the empty root anymore
 	emptyRoot := ZeroHash(32)
 	if root.Equal(&emptyRoot) {
 		t.Fatal("root should differ from empty root after insert")
 	}
 
-	// Root() should match the returned root
 	currentRoot := tree.Root()
 	if !root.Equal(&currentRoot) {
 		t.Fatal("Root() should match Insert return value")
@@ -132,7 +138,6 @@ func TestInsert_MultipleLeaves(t *testing.T) {
 		roots = append(roots, root)
 	}
 
-	// Each insert should produce a unique root
 	for i := 1; i < len(roots); i++ {
 		if roots[i].Equal(&roots[i-1]) {
 			t.Fatalf("roots %d and %d should differ", i-1, i)
@@ -141,7 +146,6 @@ func TestInsert_MultipleLeaves(t *testing.T) {
 }
 
 func TestInsert_Deterministic(t *testing.T) {
-	// Two trees with same inserts should produce same roots
 	tree1, _ := New(10)
 	tree2, _ := New(10)
 
@@ -168,17 +172,19 @@ func TestInsert_TreeFull(t *testing.T) {
 		}
 	}
 
-	// 5th insert should fail
 	var extra fr.Element
 	extra.SetUint64(999)
 	_, _, err := tree.Insert(extra)
 	if err == nil {
 		t.Fatal("expected error for full tree")
 	}
+	if !errors.Is(err, ErrTreeFull) {
+		t.Fatalf("expected ErrTreeFull, got %v", err)
+	}
 }
 
 func TestInsert_DepthOne(t *testing.T) {
-	tree, _ := New(1) // capacity = 2
+	tree, _ := New(1)
 
 	var l0, l1 fr.Element
 	l0.SetUint64(10)
@@ -187,14 +193,11 @@ func TestInsert_DepthOne(t *testing.T) {
 	root0, _, _ := tree.Insert(l0)
 	root1, _, _ := tree.Insert(l1)
 
-	// Manual computation:
-	// After first insert: root = Hash2(10, zero[0])
 	expectedRoot0 := poseidon2.Hash2(l0, ZeroHash(0))
 	if !root0.Equal(&expectedRoot0) {
 		t.Fatal("depth-1 root after first insert mismatch")
 	}
 
-	// After second insert: root = Hash2(10, 20)
 	expectedRoot1 := poseidon2.Hash2(l0, l1)
 	if !root1.Equal(&expectedRoot1) {
 		t.Fatal("depth-1 root after second insert mismatch")
@@ -227,6 +230,9 @@ func TestLeaf_OutOfRange(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for empty tree")
 	}
+	if !errors.Is(err, ErrIndexOutOfRange) {
+		t.Fatalf("expected ErrIndexOutOfRange, got %v", err)
+	}
 
 	var leaf fr.Element
 	leaf.SetUint64(1)
@@ -235,6 +241,9 @@ func TestLeaf_OutOfRange(t *testing.T) {
 	_, err = tree.Leaf(1)
 	if err == nil {
 		t.Fatal("expected error for index >= count")
+	}
+	if !errors.Is(err, ErrIndexOutOfRange) {
+		t.Fatalf("expected ErrIndexOutOfRange, got %v", err)
 	}
 }
 
@@ -272,17 +281,14 @@ func TestPathAndVerify_MultipleLeaves(t *testing.T) {
 	tree, _ := New(10)
 	const n = 16
 
-	var roots []fr.Element
 	for i := uint64(0); i < n; i++ {
 		var leaf fr.Element
 		leaf.SetUint64(i + 100)
-		root, _, _ := tree.Insert(leaf)
-		roots = append(roots, root)
+		tree.Insert(leaf)
 	}
 
 	finalRoot := tree.Root()
 
-	// Verify proof for every inserted leaf against the final root
 	for i := uint64(0); i < n; i++ {
 		proof, err := tree.Path(i)
 		if err != nil {
@@ -295,7 +301,6 @@ func TestPathAndVerify_MultipleLeaves(t *testing.T) {
 }
 
 func TestPathAndVerify_PowerOfTwoLeaves(t *testing.T) {
-	// Fill an entire subtree (8 leaves in depth-3 tree)
 	tree, _ := New(3)
 	for i := uint64(0); i < 8; i++ {
 		var leaf fr.Element
@@ -317,6 +322,9 @@ func TestPath_OutOfRange(t *testing.T) {
 	_, err := tree.Path(0)
 	if err == nil {
 		t.Fatal("expected error for empty tree")
+	}
+	if !errors.Is(err, ErrIndexOutOfRange) {
+		t.Fatalf("expected ErrIndexOutOfRange, got %v", err)
 	}
 
 	var leaf fr.Element
@@ -370,7 +378,6 @@ func TestVerifyProof_TamperedSibling(t *testing.T) {
 	root, _, _ := tree.Insert(leaf)
 	proof, _ := tree.Path(0)
 
-	// Tamper with a sibling
 	proof.Siblings[0].SetUint64(9999)
 	if VerifyProof(proof, root, 10) {
 		t.Fatal("proof should not verify with tampered sibling")
@@ -384,7 +391,6 @@ func TestVerifyProof_TamperedLeaf(t *testing.T) {
 	root, _, _ := tree.Insert(leaf)
 	proof, _ := tree.Path(0)
 
-	// Tamper with the leaf
 	proof.Leaf.SetUint64(9999)
 	if VerifyProof(proof, root, 10) {
 		t.Fatal("proof should not verify with tampered leaf")
@@ -401,7 +407,6 @@ func TestVerifyProof_TamperedIndex(t *testing.T) {
 	root := tree.Root()
 	proof, _ := tree.Path(0)
 
-	// Tamper with the index
 	proof.Index = 1
 	if VerifyProof(proof, root, 10) {
 		t.Fatal("proof should not verify with tampered index")
@@ -413,21 +418,18 @@ func TestVerifyProof_TamperedIndex(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestZeroHash(t *testing.T) {
-	// Level 0 should be zero
 	z0 := ZeroHash(0)
 	var zero fr.Element
 	if !z0.Equal(&zero) {
 		t.Fatal("ZeroHash(0) should be zero")
 	}
 
-	// Level 1 = Hash2(0, 0)
 	expected := poseidon2.Hash2(zero, zero)
 	z1 := ZeroHash(1)
 	if !z1.Equal(&expected) {
 		t.Fatal("ZeroHash(1) mismatch")
 	}
 
-	// Level 2 = Hash2(z1, z1)
 	expected2 := poseidon2.Hash2(z1, z1)
 	z2 := ZeroHash(2)
 	if !z2.Equal(&expected2) {
@@ -436,9 +438,7 @@ func TestZeroHash(t *testing.T) {
 }
 
 func TestZeroHash_MaxDepth(t *testing.T) {
-	// Should not panic
 	z := ZeroHash(MaxDepth)
-	// Should be non-zero (hash chain from zero)
 	var zero fr.Element
 	if z.Equal(&zero) {
 		t.Fatal("ZeroHash(MaxDepth) should not be zero")
@@ -450,19 +450,15 @@ func TestZeroHash_MaxDepth(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestInsert_MatchesNixCosmosFrontier(t *testing.T) {
-	// Replicate the nix-cosmos frontier algorithm manually and compare roots.
-	// This verifies the standalone tree produces identical roots.
 	depth := uint32(5)
 	tree, _ := New(depth)
 
-	// Insert leaves 1..8 and verify each root matches manual computation
 	var frontier [MaxDepth]fr.Element
 
 	for i := uint64(0); i < 8; i++ {
 		var leaf fr.Element
 		leaf.SetUint64(i + 1)
 
-		// Manual frontier computation
 		current := leaf
 		idx := i
 		for level := uint32(0); level < depth; level++ {
@@ -476,7 +472,6 @@ func TestInsert_MatchesNixCosmosFrontier(t *testing.T) {
 		}
 		expectedRoot := current
 
-		// Tree computation
 		root, _, _ := tree.Insert(leaf)
 		if !root.Equal(&expectedRoot) {
 			t.Fatalf("root mismatch at insert %d", i)
@@ -485,7 +480,7 @@ func TestInsert_MatchesNixCosmosFrontier(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Serialization helpers (for interop testing)
+// Serialization
 // ---------------------------------------------------------------------------
 
 func TestRootBytes(t *testing.T) {
@@ -500,7 +495,6 @@ func TestRootBytes(t *testing.T) {
 		t.Fatalf("root bytes length = %d, want 32", len(rootBytes))
 	}
 
-	// Round-trip
 	var restored fr.Element
 	restored.SetBytes(rootBytes[:])
 	if !root.Equal(&restored) {
@@ -508,8 +502,199 @@ func TestRootBytes(t *testing.T) {
 	}
 }
 
+func TestMarshalUnmarshal_Empty(t *testing.T) {
+	tree, _ := New(20)
+	data := tree.Marshal()
+
+	restored, err := Unmarshal(data)
+	if err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if restored.Depth() != tree.Depth() {
+		t.Fatalf("depth mismatch: %d vs %d", restored.Depth(), tree.Depth())
+	}
+	if restored.Count() != 0 {
+		t.Fatalf("count = %d, want 0", restored.Count())
+	}
+
+	r1 := tree.Root()
+	r2 := restored.Root()
+	if !r1.Equal(&r2) {
+		t.Fatal("root mismatch after unmarshal of empty tree")
+	}
+}
+
+func TestMarshalUnmarshal_WithLeaves(t *testing.T) {
+	tree, _ := New(10)
+	for i := uint64(0); i < 16; i++ {
+		var leaf fr.Element
+		leaf.SetUint64(i + 100)
+		tree.Insert(leaf)
+	}
+
+	data := tree.Marshal()
+	restored, err := Unmarshal(data)
+	if err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+
+	if restored.Depth() != tree.Depth() {
+		t.Fatalf("depth mismatch")
+	}
+	if restored.Count() != tree.Count() {
+		t.Fatalf("count mismatch: %d vs %d", restored.Count(), tree.Count())
+	}
+
+	r1 := tree.Root()
+	r2 := restored.Root()
+	if !r1.Equal(&r2) {
+		t.Fatal("root mismatch after unmarshal")
+	}
+
+	// Verify all leaves round-trip
+	for i := uint64(0); i < tree.Count(); i++ {
+		l1, _ := tree.Leaf(i)
+		l2, _ := restored.Leaf(i)
+		if !l1.Equal(&l2) {
+			t.Fatalf("leaf %d mismatch after unmarshal", i)
+		}
+	}
+
+	// Verify proofs still work after unmarshal
+	for i := uint64(0); i < tree.Count(); i++ {
+		proof, err := restored.Path(i)
+		if err != nil {
+			t.Fatalf("Path(%d) on restored: %v", i, err)
+		}
+		if !VerifyProof(proof, r2, 10) {
+			t.Fatalf("proof for leaf %d failed after unmarshal", i)
+		}
+	}
+}
+
+func TestMarshalUnmarshal_InsertAfterRestore(t *testing.T) {
+	tree, _ := New(10)
+	for i := uint64(0); i < 8; i++ {
+		var leaf fr.Element
+		leaf.SetUint64(i + 1)
+		tree.Insert(leaf)
+	}
+
+	data := tree.Marshal()
+	restored, err := Unmarshal(data)
+	if err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+
+	// Insert the same leaf into both trees
+	var next fr.Element
+	next.SetUint64(999)
+	root1, idx1, _ := tree.Insert(next)
+	root2, idx2, _ := restored.Insert(next)
+
+	if idx1 != idx2 {
+		t.Fatalf("index mismatch: %d vs %d", idx1, idx2)
+	}
+	if !root1.Equal(&root2) {
+		t.Fatal("root mismatch after insert on restored tree")
+	}
+}
+
+func TestUnmarshal_InvalidData(t *testing.T) {
+	tests := []struct {
+		name string
+		data []byte
+	}{
+		{"nil", nil},
+		{"too short", []byte{1, 2, 3}},
+		{"bad magic", make([]byte, 16)},
+		{"depth zero", func() []byte {
+			d := make([]byte, 16)
+			copy(d, []byte("MKL1"))
+			return d
+		}()},
+		{"depth too large", func() []byte {
+			d := make([]byte, 16)
+			copy(d, []byte("MKL1"))
+			d[4] = 0
+			d[5] = 0
+			d[6] = 0
+			d[7] = 255 // depth = 255
+			return d
+		}()},
+		{"count exceeds capacity", func() []byte {
+			d := make([]byte, 16)
+			copy(d, []byte("MKL1"))
+			d[7] = 1 // depth = 1, capacity = 2
+			d[15] = 5 // count = 5
+			return d
+		}()},
+		{"truncated frontier", func() []byte {
+			d := make([]byte, 20) // too short for depth=1 frontier (needs 16 + 32)
+			copy(d, []byte("MKL1"))
+			d[7] = 1 // depth = 1
+			return d
+		}()},
+		{"truncated node count", func() []byte {
+			d := make([]byte, 16+32) // header + frontier but no node count
+			copy(d, []byte("MKL1"))
+			d[7] = 1
+			return d
+		}()},
+		{"truncated nodes", func() []byte {
+			d := make([]byte, 16+32+8) // header + frontier + node count
+			copy(d, []byte("MKL1"))
+			d[7] = 1
+			// node count = 1 but no node data
+			d[16+32+7] = 1
+			return d
+		}()},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Unmarshal(tc.data)
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if !errors.Is(err, ErrInvalidSnapshot) {
+				t.Fatalf("expected ErrInvalidSnapshot, got %v", err)
+			}
+		})
+	}
+}
+
+func TestUnmarshal_NodeLevelExceedsDepth(t *testing.T) {
+	tree, _ := New(2)
+	var leaf fr.Element
+	leaf.SetUint64(1)
+	tree.Insert(leaf)
+
+	data := tree.Marshal()
+
+	// Find and corrupt a node's level field to exceed depth
+	// The node section starts after header (16) + frontier (2*32=64) + node count (8) = 88
+	// Each node is 44 bytes: 4 level + 8 index + 32 value
+	// Set level to 99 on the first node
+	nodeStart := 16 + 2*32 + 8
+	if len(data) > nodeStart+4 {
+		data[nodeStart] = 0
+		data[nodeStart+1] = 0
+		data[nodeStart+2] = 0
+		data[nodeStart+3] = 99
+	}
+
+	_, err := Unmarshal(data)
+	if err == nil {
+		t.Fatal("expected error for node level exceeding depth")
+	}
+	if !errors.Is(err, ErrInvalidSnapshot) {
+		t.Fatalf("expected ErrInvalidSnapshot, got %v", err)
+	}
+}
+
 // ---------------------------------------------------------------------------
-// Concurrent access
+// Concurrent access (unsafe Tree — reads only)
 // ---------------------------------------------------------------------------
 
 func TestConcurrentReads(t *testing.T) {
@@ -558,8 +743,6 @@ func TestInsert_ZeroLeaf(t *testing.T) {
 	if index != 0 {
 		t.Fatalf("index = %d, want 0", index)
 	}
-	// Root should equal the zero root since inserting zero into position 0
-	// produces the same tree as the empty tree
 	emptyRoot := ZeroHash(10)
 	if !root.Equal(&emptyRoot) {
 		t.Fatal("inserting zero leaf should produce the empty root")
@@ -568,7 +751,6 @@ func TestInsert_ZeroLeaf(t *testing.T) {
 
 func TestInsert_LargeFieldElement(t *testing.T) {
 	tree, _ := New(10)
-	// Use a large field element (close to the modulus)
 	var large fr.Element
 	large.SetBytes(bytes.Repeat([]byte{0xff}, 32))
 
@@ -585,11 +767,10 @@ func TestInsert_LargeFieldElement(t *testing.T) {
 }
 
 func TestInsert_ConsecutiveOddEven(t *testing.T) {
-	// Specifically tests the left/right child logic in frontier approach
 	tree, _ := New(4)
 	for i := uint64(0); i < 10; i++ {
 		var leaf fr.Element
-		leaf.SetUint64(i * 7) // arbitrary values
+		leaf.SetUint64(i * 7)
 		tree.Insert(leaf)
 	}
 
@@ -603,7 +784,6 @@ func TestInsert_ConsecutiveOddEven(t *testing.T) {
 }
 
 func TestMultipleTreesSameDepth(t *testing.T) {
-	// Different contents should produce different roots
 	t1, _ := New(10)
 	t2, _ := New(10)
 
@@ -618,5 +798,43 @@ func TestMultipleTreesSameDepth(t *testing.T) {
 	r2 := t2.Root()
 	if r1.Equal(&r2) {
 		t.Fatal("different leaves should produce different roots")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Structured error messages
+// ---------------------------------------------------------------------------
+
+func TestErrorMessages(t *testing.T) {
+	// ErrTreeFull should contain capacity
+	tree, _ := New(1) // capacity = 2
+	var l fr.Element
+	l.SetUint64(1)
+	tree.Insert(l)
+	l.SetUint64(2)
+	tree.Insert(l)
+	l.SetUint64(3)
+	_, _, err := tree.Insert(l)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	errMsg := err.Error()
+	if !bytes.Contains([]byte(errMsg), []byte("2 leaves")) {
+		t.Fatalf("error should mention capacity: %s", errMsg)
+	}
+
+	// ErrIndexOutOfRange should contain index and count
+	tree2, _ := New(10)
+	_, err = tree2.Leaf(5)
+	errMsg = err.Error()
+	if !bytes.Contains([]byte(errMsg), []byte("5")) {
+		t.Fatalf("error should mention index: %s", errMsg)
+	}
+
+	// ErrDepthOutOfRange should contain the depth
+	_, err = New(99)
+	errMsg = err.Error()
+	if !bytes.Contains([]byte(errMsg), []byte("99")) {
+		t.Fatalf("error should mention depth: %s", errMsg)
 	}
 }

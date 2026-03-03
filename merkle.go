@@ -9,9 +9,15 @@
 // This is a pure in-memory implementation with no storage dependencies, suitable
 // for client-side proof generation, testing, and any application that needs a
 // ZK-friendly Merkle tree.
+//
+// For concurrent access, use [SafeTree] which wraps [Tree] with a [sync.RWMutex].
+//
+// For persistence, use [Tree.Marshal] and [Unmarshal] to serialize/deserialize
+// the tree state.
 package merkle
 
 import (
+	"encoding/binary"
 	"fmt"
 
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
@@ -50,6 +56,8 @@ type nodeKey struct {
 // The tree supports two operations: [Tree.Insert] appends a new leaf and returns
 // the updated root, and [Tree.Path] generates a Merkle inclusion proof for any
 // previously inserted leaf.
+//
+// Tree is NOT safe for concurrent use. For concurrent access, use [SafeTree].
 type Tree struct {
 	depth    uint32
 	count    uint64
@@ -59,9 +67,10 @@ type Tree struct {
 
 // New creates a new empty Merkle tree with the given depth.
 // The tree can hold up to 2^depth leaves. Depth must be between 1 and [MaxDepth].
+// Returns [ErrDepthOutOfRange] if depth is invalid.
 func New(depth uint32) (*Tree, error) {
 	if depth == 0 || depth > MaxDepth {
-		return nil, fmt.Errorf("merkle: depth must be between 1 and %d, got %d", MaxDepth, depth)
+		return nil, &depthOutOfRangeError{depth: depth}
 	}
 	return &Tree{
 		depth: depth,
@@ -78,24 +87,26 @@ func (t *Tree) NextIndex() uint64 { return t.count }
 // Count returns the number of leaves inserted so far.
 func (t *Tree) Count() uint64 { return t.count }
 
+// Capacity returns the maximum number of leaves the tree can hold (2^depth).
+func (t *Tree) Capacity() uint64 { return uint64(1) << t.depth }
+
 // Root returns the current Merkle root. For an empty tree, this is the root of
 // a tree where all leaves are zero (precomputedZeros[depth]).
 func (t *Tree) Root() fr.Element {
 	if t.count == 0 {
 		return precomputedZeros[t.depth]
 	}
-	// The root is always the node at (depth, 0)
 	if v, ok := t.nodes[nodeKey{level: t.depth, index: 0}]; ok {
 		return v
 	}
 	return precomputedZeros[t.depth]
 }
 
-// Leaf returns the leaf at the given index, or an error if the index is out of
-// range.
+// Leaf returns the leaf at the given index.
+// Returns [ErrIndexOutOfRange] if the index is >= [Tree.Count].
 func (t *Tree) Leaf(index uint64) (fr.Element, error) {
 	if index >= t.count {
-		return fr.Element{}, fmt.Errorf("merkle: leaf index %d out of range (count=%d)", index, t.count)
+		return fr.Element{}, &indexOutOfRangeError{index: index, count: t.count}
 	}
 	if v, ok := t.nodes[nodeKey{level: 0, index: index}]; ok {
 		return v, nil
@@ -104,11 +115,12 @@ func (t *Tree) Leaf(index uint64) (fr.Element, error) {
 }
 
 // Insert appends a leaf to the tree using the frontier approach.
-// Returns the new root and the leaf index. Returns an error if the tree is full.
+// Returns the new root and the leaf index.
+// Returns [ErrTreeFull] if the tree has reached its maximum capacity.
 func (t *Tree) Insert(leaf fr.Element) (root fr.Element, index uint64, err error) {
 	maxLeaves := uint64(1) << t.depth
 	if t.count >= maxLeaves {
-		return fr.Element{}, 0, fmt.Errorf("merkle: tree is full (max %d leaves)", maxLeaves)
+		return fr.Element{}, 0, &treeFullError{max: maxLeaves}
 	}
 
 	index = t.count
@@ -151,10 +163,10 @@ type Proof struct {
 }
 
 // Path generates a Merkle inclusion proof for the leaf at the given index.
-// Returns an error if the index is out of range.
+// Returns [ErrIndexOutOfRange] if the index is >= [Tree.Count].
 func (t *Tree) Path(index uint64) (*Proof, error) {
 	if index >= t.count {
-		return nil, fmt.Errorf("merkle: leaf index %d out of range (count=%d)", index, t.count)
+		return nil, &indexOutOfRangeError{index: index, count: t.count}
 	}
 
 	leaf, _ := t.Leaf(index)
@@ -172,7 +184,6 @@ func (t *Tree) Path(index uint64) (*Proof, error) {
 		if v, ok := t.nodes[nodeKey{level: level, index: siblingIdx}]; ok {
 			siblings[level] = v
 		} else {
-			// Sibling hasn't been computed — it's a zero subtree
 			siblings[level] = precomputedZeros[level]
 		}
 
@@ -205,4 +216,144 @@ func VerifyProof(proof *Proof, root fr.Element, depth uint32) bool {
 	}
 
 	return current.Equal(&root)
+}
+
+// ---------------------------------------------------------------------------
+// Serialization
+// ---------------------------------------------------------------------------
+
+// snapshotMagic identifies a serialized tree snapshot.
+var snapshotMagic = [4]byte{'M', 'K', 'L', '1'}
+
+// Marshal serializes the tree state into a binary format suitable for
+// persistence. The snapshot can be restored with [Unmarshal].
+//
+// Wire format:
+//
+//	[4]  magic "MKL1"
+//	[4]  depth    (big-endian uint32)
+//	[8]  count    (big-endian uint64)
+//	[depth * 32]  frontier elements
+//	[8]  numNodes (big-endian uint64)
+//	for each node:
+//	  [4]  level   (big-endian uint32)
+//	  [8]  index   (big-endian uint64)
+//	  [32] value   (fr.Element bytes)
+func (t *Tree) Marshal() []byte {
+	numNodes := uint64(len(t.nodes))
+	// Header: 4 magic + 4 depth + 8 count = 16
+	// Frontier: depth * 32
+	// Nodes header: 8
+	// Nodes: numNodes * (4 + 8 + 32) = numNodes * 44
+	size := 16 + int(t.depth)*32 + 8 + int(numNodes)*44
+	buf := make([]byte, 0, size)
+
+	// Magic
+	buf = append(buf, snapshotMagic[:]...)
+
+	// Depth
+	var tmp [8]byte
+	binary.BigEndian.PutUint32(tmp[:4], t.depth)
+	buf = append(buf, tmp[:4]...)
+
+	// Count
+	binary.BigEndian.PutUint64(tmp[:8], t.count)
+	buf = append(buf, tmp[:8]...)
+
+	// Frontier
+	for i := uint32(0); i < t.depth; i++ {
+		b := t.frontier[i].Bytes()
+		buf = append(buf, b[:]...)
+	}
+
+	// Node count
+	binary.BigEndian.PutUint64(tmp[:8], numNodes)
+	buf = append(buf, tmp[:8]...)
+
+	// Nodes
+	for k, v := range t.nodes {
+		binary.BigEndian.PutUint32(tmp[:4], k.level)
+		buf = append(buf, tmp[:4]...)
+		binary.BigEndian.PutUint64(tmp[:8], k.index)
+		buf = append(buf, tmp[:8]...)
+		b := v.Bytes()
+		buf = append(buf, b[:]...)
+	}
+
+	return buf
+}
+
+// Unmarshal restores a tree from a snapshot produced by [Tree.Marshal].
+// Returns [ErrInvalidSnapshot] if the data is malformed or inconsistent.
+func Unmarshal(data []byte) (*Tree, error) {
+	if len(data) < 16 {
+		return nil, &snapshotError{msg: "data too short for header"}
+	}
+
+	// Magic
+	if data[0] != snapshotMagic[0] || data[1] != snapshotMagic[1] ||
+		data[2] != snapshotMagic[2] || data[3] != snapshotMagic[3] {
+		return nil, &snapshotError{msg: "bad magic"}
+	}
+
+	// Depth
+	depth := binary.BigEndian.Uint32(data[4:8])
+	if depth == 0 || depth > MaxDepth {
+		return nil, &snapshotError{msg: fmt.Sprintf("invalid depth %d", depth)}
+	}
+
+	// Count
+	count := binary.BigEndian.Uint64(data[8:16])
+	maxLeaves := uint64(1) << depth
+	if count > maxLeaves {
+		return nil, &snapshotError{msg: fmt.Sprintf("count %d exceeds capacity %d", count, maxLeaves)}
+	}
+
+	offset := 16
+
+	// Frontier
+	frontierSize := int(depth) * 32
+	if len(data) < offset+frontierSize {
+		return nil, &snapshotError{msg: "data too short for frontier"}
+	}
+	var frontier [MaxDepth]fr.Element
+	for i := uint32(0); i < depth; i++ {
+		frontier[i].SetBytes(data[offset : offset+32])
+		offset += 32
+	}
+
+	// Node count
+	if len(data) < offset+8 {
+		return nil, &snapshotError{msg: "data too short for node count"}
+	}
+	numNodes := binary.BigEndian.Uint64(data[offset : offset+8])
+	offset += 8
+
+	// Nodes
+	nodesSize := int(numNodes) * 44
+	if len(data) < offset+nodesSize {
+		return nil, &snapshotError{msg: "data too short for nodes"}
+	}
+	nodes := make(map[nodeKey]fr.Element, numNodes)
+	for i := uint64(0); i < numNodes; i++ {
+		level := binary.BigEndian.Uint32(data[offset : offset+4])
+		offset += 4
+		index := binary.BigEndian.Uint64(data[offset : offset+8])
+		offset += 8
+		var val fr.Element
+		val.SetBytes(data[offset : offset+32])
+		offset += 32
+
+		if level > depth {
+			return nil, &snapshotError{msg: fmt.Sprintf("node level %d exceeds depth %d", level, depth)}
+		}
+		nodes[nodeKey{level: level, index: index}] = val
+	}
+
+	return &Tree{
+		depth:    depth,
+		count:    count,
+		frontier: frontier,
+		nodes:    nodes,
+	}, nil
 }

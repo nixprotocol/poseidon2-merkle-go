@@ -58,6 +58,76 @@ func FuzzInsertAndVerify(f *testing.F) {
 	})
 }
 
+// FuzzMarshalRoundTrip tests that serialization never loses data.
+func FuzzMarshalRoundTrip(f *testing.F) {
+	f.Add([]byte{0, 0, 0, 1})
+	f.Add(make([]byte, 32))
+	f.Add(make([]byte, 64))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) < 1 {
+			return
+		}
+
+		tree, _ := New(6) // depth 6, max 64 leaves
+
+		nLeaves := len(data) / 4
+		if nLeaves > 32 {
+			nLeaves = 32
+		}
+		if nLeaves == 0 {
+			nLeaves = 1
+		}
+
+		for i := 0; i < nLeaves; i++ {
+			var leaf fr.Element
+			start := (i * 4) % len(data)
+			end := start + 4
+			if end > len(data) {
+				end = len(data)
+			}
+			leaf.SetBytes(data[start:end])
+			if _, _, err := tree.Insert(leaf); err != nil {
+				return
+			}
+		}
+
+		// Marshal and unmarshal
+		snapshot := tree.Marshal()
+		restored, err := Unmarshal(snapshot)
+		if err != nil {
+			t.Fatalf("Unmarshal failed: %v", err)
+		}
+
+		// Check root and count match
+		r1 := tree.Root()
+		r2 := restored.Root()
+		if !r1.Equal(&r2) {
+			t.Fatal("root mismatch after round-trip")
+		}
+		if tree.Count() != restored.Count() {
+			t.Fatalf("count mismatch: %d vs %d", tree.Count(), restored.Count())
+		}
+	})
+}
+
+// FuzzUnmarshal tests that arbitrary bytes never cause panics in Unmarshal.
+func FuzzUnmarshal(f *testing.F) {
+	// Seed with a valid snapshot
+	tree, _ := New(4)
+	var leaf fr.Element
+	leaf.SetUint64(42)
+	tree.Insert(leaf)
+	f.Add(tree.Marshal())
+	f.Add([]byte{})
+	f.Add(make([]byte, 16))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		// Must not panic — errors are fine
+		Unmarshal(data)
+	})
+}
+
 // FuzzVerifyProof tests that random proofs never cause panics and that
 // tampered proofs are rejected.
 func FuzzVerifyProof(f *testing.F) {

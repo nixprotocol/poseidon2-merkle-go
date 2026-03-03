@@ -67,3 +67,55 @@ func BenchmarkVerifyProof_Depth32(b *testing.B) {
 		VerifyProof(proof, root, 32)
 	}
 }
+
+func BenchmarkSafeInsert_Depth20(b *testing.B) {
+	st, _ := NewSafe(20)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var leaf fr.Element
+		leaf.SetUint64(uint64(i))
+		st.Insert(leaf)
+	}
+}
+
+func BenchmarkInsertBatch_100_Depth20(b *testing.B) {
+	leaves := make([]fr.Element, 100)
+	for i := range leaves {
+		leaves[i].SetUint64(uint64(i + 1))
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		st, _ := NewSafe(20)
+		st.InsertBatch(leaves)
+	}
+}
+
+func BenchmarkMarshal_Depth20_100Leaves(b *testing.B) {
+	tree, _ := New(20)
+	for i := uint64(0); i < 100; i++ {
+		var leaf fr.Element
+		leaf.SetUint64(i + 1)
+		tree.Insert(leaf)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		tree.Marshal()
+	}
+}
+
+func BenchmarkUnmarshal_Depth20_100Leaves(b *testing.B) {
+	tree, _ := New(20)
+	for i := uint64(0); i < 100; i++ {
+		var leaf fr.Element
+		leaf.SetUint64(i + 1)
+		tree.Insert(leaf)
+	}
+	data := tree.Marshal()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		Unmarshal(data)
+	}
+}
