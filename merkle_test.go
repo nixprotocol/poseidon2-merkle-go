@@ -625,7 +625,7 @@ func TestUnmarshal_InvalidData(t *testing.T) {
 		{"count exceeds capacity", func() []byte {
 			d := make([]byte, 16)
 			copy(d, []byte("MKL1"))
-			d[7] = 1 // depth = 1, capacity = 2
+			d[7] = 1  // depth = 1, capacity = 2
 			d[15] = 5 // count = 5
 			return d
 		}()},

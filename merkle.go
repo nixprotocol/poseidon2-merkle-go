@@ -330,7 +330,15 @@ func Unmarshal(data []byte) (*Tree, error) {
 	offset += 8
 
 	// Nodes
-	nodesSize := int(numNodes) * 44
+	//
+	// Bound numNodes BEFORE multiplying: int(numNodes)*44 overflows for large
+	// attacker-supplied counts, wrapping to a small or negative value that
+	// passes the length guard and then reads out of bounds.
+	const nodeRecordSize = 44
+	if numNodes > uint64((len(data)-offset)/nodeRecordSize) {
+		return nil, &snapshotError{msg: "data too short for nodes"}
+	}
+	nodesSize := int(numNodes) * nodeRecordSize
 	if len(data) < offset+nodesSize {
 		return nil, &snapshotError{msg: "data too short for nodes"}
 	}
